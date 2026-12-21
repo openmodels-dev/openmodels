@@ -1,12 +1,13 @@
 # Making Your Estimators OpenModels-Friendly
 
-OpenModels saves and loads a custom or third-party estimator with no code of its own, as long as
-the estimator follows a few scikit-learn conventions (see
-"What a third-party estimator needs" in [Supported Models](supported_models.md)).
-This page is for package authors who want to make sure their estimators do. It covers the
-checks you can add to your test suite and the usual fixes when they fail.
+OpenModels saves what `get_params()` returns plus every public fitted attribute ending in `_`.
+If your estimator can predict from only those, OpenModels can save and load it with no code of
+its own, and two checks in your test suite prove it.
 
-## The contract in short
+This page is for package authors. It shows the two checks to add, what a failure means and how
+to fix it, and the full set of checks for when you want more.
+
+## The contract
 
 OpenModels saves an estimator's params (`get_params(deep=False)`) and its public fitted
 attributes ending in `_`. Loading calls the class with the params and sets the attributes back.
@@ -20,124 +21,63 @@ So:
 Private attributes (`_rng`, `_is_fitted`) and objects of other types (a solver, a client, another
 library's model object) don't survive a save and load.
 
-## Adding the checks to your tests
+These are scikit-learn's own conventions
+([Estimated attributes](https://scikit-learn.org/stable/developers/develop.html#estimated-attributes)),
+so following them also helps inspection and other serializers.
 
-`openmodels.utils.estimator_checks` follows the layout of scikit-learn's
-`sklearn.utils.estimator_checks`. If your tests already use scikit-learn's
-`parametrize_with_checks`, the OpenModels version takes the same arguments and the test body is
-the same:
+## Add the checks
+
+Two checks cover the contract. Add them to your tests, one test per estimator and check:
 
 ```python
-from openmodels.utils import estimator_checks as om
+import pytest
+
+from openmodels.utils.estimator_checks import (
+    check_estimators_openmodels,
+    check_inference_state_is_public,
+)
 
 from mypackage import MyRegressor, MyTransformer
 
 
-@om.parametrize_with_checks([MyRegressor(), MyTransformer(window=5)])
+@pytest.mark.parametrize(
+    "check", [check_inference_state_is_public, check_estimators_openmodels]
+)
+@pytest.mark.parametrize("estimator", [MyRegressor(), MyTransformer(window=5)])
 def test_openmodels(estimator, check):
-    check(estimator)
+    check(type(estimator).__name__, estimator)
 ```
-
-Import the module rather than its functions, so they don't clash with scikit-learn's.
-
-Outside pytest, `check_estimator` runs every check and raises the first failure:
-
-```python
-om.check_estimator(MyRegressor())
-```
-
-With `on_fail=None` it runs them all instead and returns one result dict per check, as
-scikit-learn's does.
-
-Each check can also be called on its own, with scikit-learn's check signature:
-
-```python
-from openmodels.utils.estimator_checks import check_estimators_openmodels
-
-def test_openmodels(estimator):
-    check_estimators_openmodels(type(estimator).__name__, estimator)
-```
-
-### What the checks do
-
-The checks run in this order, so the first failure is the cause and not a symptom:
 
 | Check | What it tests |
 |---|---|
-| `check_inference_methods_known` | Every public method is either an inference method the checks call or declared as not inference. Otherwise a method of your own would never be compared. |
 | `check_inference_state_is_public` | Inference needs only the params and the public fitted attributes ending in `_`. It rebuilds the fitted estimator from just those and compares every inference method. It involves no OpenModels code: it tests the convention. |
-| `check_estimators_openmodels` | The fitted estimator survives an OpenModels save and load, in each installed format, with the same result from every inference method. |
+| `check_estimators_openmodels` | The fitted estimator survives an OpenModels save and load (JSON by default), with the same result from every inference method. |
 
-Like scikit-learn's checks, they make their own data, the data of scikit-learn's
-`check_estimators_pickle`, adjusted to the estimator's tags (positive-only input, pairwise input,
-NaNs when allowed). Then they clone the estimator, set `random_state`, and fit it. An estimator
-whose tags say it doesn't take 2D arrays, or that sets scikit-learn's `_skip_test` tag, is
-skipped with a warning.
+Like scikit-learn's checks, each one makes its own data (the data of scikit-learn's
+`check_estimators_pickle`, adjusted to the estimator's tags), clones the estimator, sets
+`random_state` and fits it. The methods they compare are `predict`, `predict_proba`,
+`decision_function`, `transform`, `inverse_transform`, `score_samples` and the other scikit-learn
+inference methods your estimator has.
 
-### Estimators that take a fitted estimator
+If you have many estimators, build the list from your package's discovery function (for
+example `all_estimators()`), so new estimators are checked without anyone adding them.
 
-Unlike scikit-learn's `clone`, the checks' clone keeps fitted the estimators an estimator holds as
-params, at any depth (inside a `Pipeline`, a list, a dict). So an estimator that takes an already
-fitted model, such as an outlier detector wrapping a fitted PCA or `SelectFromModel(...,
-prefit=True)`, can be checked as your users build it. Fit that model on `make_check_data`, the
-data the checks fit on (30 samples, 3 features, adjusted to the estimator's tags), so the shapes
-match:
+If OpenModels is an optional test dependency, or your package supports Python versions
+OpenModels doesn't (it needs 3.11+), skip the module when it's missing:
 
 ```python
-from openmodels.utils import estimator_checks as om
+pytest.importorskip("openmodels")
 
-X, y = om.make_check_data(HotellingT2(model=PCA(2)))
-om.check_estimator(HotellingT2(model=PCA(2).fit(X)))
+from openmodels.utils.estimator_checks import ...  # noqa: E402
 ```
 
-The fitted model is copied, never changed. scikit-learn's own `check_estimator` still can't test
-such an estimator: its checks refit it on data of other shapes.
+## What a failure means
 
-The classes to register with `custom_estimators` are found automatically: the estimator's class
-and those of any estimators it holds. Pass `custom_estimators` to use your package's own
-discovery function instead.
+Each failure names its cause. Read them in this order:
 
-### Options
-
-- **`extra_calls`**: inference methods the checks don't call by default, or that take other
-  arguments, as `{method: call(estimator, X, y)}`. An entry for a method the checks already call
-  replaces how it's called:
-
-  ```python
-  extra_calls = {
-      "predict_all_components": lambda e, X, y: e.predict_all_components(X),
-      "predict": lambda e, X, y: e.predict(X, y),
-      "transform": lambda e, X, y: e.transform(X, reference=X[:1]),  # metadata routing
-  }
-  ```
-
-- **`not_inference`**: public methods that aren't inference (they train, configure, or don't
-  read the fitted state), e.g. `["fit_predict_residuals"]`. `fit`, `get_params`, `set_output`
-  and the other scikit-learn ones are known already.
-- **`expected_failed_checks`**: `{check_name: reason}` for checks you know fail, as in
-  scikit-learn. A check name covers every format.
-- **`formats`**: the formats to test. By default, every registered format whose dependencies are
-  installed.
-
-In `parametrize_with_checks`, `expected_failed_checks`, `extra_calls` and `not_inference` can be
-functions of the estimator, so one decorator covers estimators that need different options:
-
-```python
-@om.parametrize_with_checks(
-    ESTIMATORS,
-    extra_calls=lambda est: EXTRA_CALLS.get(type(est).__name__),
-    expected_failed_checks=lambda est: EXPECTED_FAILURES.get(type(est).__name__, {}),
-)
-def test_openmodels(estimator, check):
-    check(estimator)
-```
-
-## Reading a failure
-
-Each failure names its cause. The three common ones:
-
-**A private attribute that inference reads.** `check_inference_state_is_public` names the
-method and the attributes that weren't copied:
+**The state check fails: your estimator keeps state where scikit-learn says it shouldn't.** The
+message names the method and the attributes that weren't copied. Fix it in your code (see
+Common fixes below):
 
 ```text
 MyTransformer needs state beyond its params and public fitted attributes ending in '_':
@@ -145,26 +85,29 @@ MyTransformer needs state beyond its params and public fitted attributes ending 
 attributes not copied: _rng
 ```
 
-`check_estimators_openmodels` then fails the same way, listing the attributes that weren't
-saved.
+The round trip then fails the same way, listing the attributes that weren't saved.
 
-**A value of a type OpenModels doesn't handle.** Saving is refused, and the error names the
-attribute and the type:
+**Only the round trip fails: a public attribute holds a type OpenModels can't save.** Saving is
+refused, and the error names the attribute and the type:
 
 ```text
 MyRegressor can't be saved with openmodels (json): SerializationError: Can't serialize MyRegressor.solver_ (mypackage._solvers.Solver): no handler for this type
 ```
 
-**A method that needs other arguments.** If every inference method raised the same error on
-both copies, nothing was compared, and the check fails instead of passing. Pass the methods in
-`extra_calls` with the arguments they need.
+Store the arrays the object is built from instead (see below). If the refused type is a general
+NumPy, SciPy or scikit-learn type, the gap is in OpenModels: please
+[open an issue](https://github.com/openmodels-dev/openmodels/issues).
+
+**"Nothing was compared": a method needs other arguments.** If every inference method raised the
+same error on both copies, the check fails rather than passing. Tell it how to call the method
+with `extra_calls` (see When the checks need help, below).
 
 ## Common fixes
 
+- **Rename fitted state to a public name ending in `_`**: `_half_window` → `half_window_`.
 - **Compute derived values where they're used**, from public state, instead of caching them in a
   private attribute in `fit`. If computing them is expensive, store them as a public attribute
   ending in `_`.
-- **Rename fitted state to a public name ending in `_`**: `_half_window` → `half_window_`.
 - **Don't store helper or solver objects.** Store the arrays they're built from as public
   attributes, and build the object when it's needed (lazily, or in a property).
 - **Don't keep a fitted flag.** Replace `self._is_fitted` with scikit-learn's
@@ -173,12 +116,108 @@ both copies, nothing was compared, and the check fails instead of passing. Pass 
   uses it (`check_random_state(self.random_state)`), or store it as a public attribute such as
   `random_state_`. NumPy random states are saved.
 
-These are scikit-learn's own conventions
-([Estimated attributes](https://scikit-learn.org/stable/developers/develop.html#estimated-attributes)),
-so the changes also help inspection and other serializers.
+## When the checks need help
 
-If the refused type is a general NumPy, SciPy or scikit-learn type, the gap is in OpenModels:
-please [open an issue](https://github.com/openmodels-dev/openmodels/issues).
+**A method needs more than `X`, or isn't a standard inference method.** Pass `extra_calls`,
+`{method: call(estimator, X, y)}`. An entry for a method the checks already call replaces how
+it's called:
+
+```python
+EXTRA_CALLS = {
+    "MyDetector": {"predict": lambda e, X, y: e.predict(X, y)},
+    "MyTransformer": {"transform": lambda e, X, y: e.transform(X, reference=X[:1])},
+    "MyModel": {"predict_all_components": lambda e, X, y: e.predict_all_components(X)},
+}
+
+
+def test_openmodels(estimator, check):
+    name = type(estimator).__name__
+    check(name, estimator, extra_calls=EXTRA_CALLS.get(name))
+```
+
+**An estimator takes an already fitted model** (an outlier detector wrapping a fitted PCA,
+`SelectFromModel(..., prefit=True)`). Unlike scikit-learn's `clone`, the checks' clone keeps
+fitted the estimators an estimator holds as params, at any depth (inside a `Pipeline`, a list, a
+dict), so you can check it as your users build it. Fit that model on `make_check_data`, the data
+the checks fit on (30 samples, 3 features, adjusted to the estimator's tags), so the shapes
+match:
+
+```python
+from openmodels.utils.estimator_checks import make_check_data
+
+X, y = make_check_data(HotellingT2(model=PCA(2)))
+estimator = HotellingT2(model=PCA(2).fit(X))
+```
+
+The fitted model is copied, never changed. scikit-learn's own `check_estimator` can't test such
+an estimator: its checks refit it on data of other shapes.
+
+**An estimator subclasses a scikit-learn one that keeps private state on purpose** (for example
+`PLSRegression._x_mean`). Called directly, `check_inference_state_is_public` copies only public
+attributes, so pass that state as `allowed_private=["_x_mean"]`. The full checks below fill it
+in for you.
+
+**A check is skipped.** An estimator whose tags say it doesn't take 2D arrays, or that sets
+scikit-learn's `_skip_test` tag, is skipped (`unittest.SkipTest`).
+
+## The full checks
+
+The two checks above are enough to keep your estimators saveable. The full set adds:
+
+- `check_inference_methods_known`: every public method is either an inference method the checks
+  call or declared as not inference. Otherwise a method of your own (say, `predict_labels`)
+  would never be compared.
+- the round trip in every installed format (JSON, YAML, pickle, msgpack), not only JSON.
+
+`openmodels.utils.estimator_checks` follows the layout of scikit-learn's
+`sklearn.utils.estimator_checks`, so if your tests already use scikit-learn's
+`parametrize_with_checks`, this one takes the same arguments and the test body is the same:
+
+```python
+from openmodels.utils import estimator_checks as om
+
+
+@om.parametrize_with_checks(
+    [MyRegressor(), MyTransformer(window=5)],
+    extra_calls=lambda est: EXTRA_CALLS.get(type(est).__name__),
+    not_inference=["fit_predict_residuals"],
+)
+def test_openmodels_full(estimator, check):
+    check(estimator)
+```
+
+Import the module rather than these two functions, so they don't clash with scikit-learn's
+`check_estimator` and `parametrize_with_checks`.
+
+Outside pytest, `check_estimator` runs every check and raises the first failure. With
+`on_fail=None` it runs them all and returns one result dict per check, as scikit-learn's does:
+
+```python
+om.check_estimator(MyRegressor())
+```
+
+The full checks run in this order, so the first failure is the cause and not a symptom:
+`check_inference_methods_known`, `check_inference_state_is_public`, then
+`check_estimators_openmodels` in each format.
+
+`check_inference_methods_known` fails whenever a public method is added, until it's listed in
+`extra_calls` or `not_inference`, which is bookkeeping rather than a bug. Many packages run the
+two checks above on every pull request and the full checks now and then (scheduled, or by hand).
+
+## Options
+
+| Option | Takes | Used by |
+|---|---|---|
+| `extra_calls` | `{method: call(estimator, X, y)}`: inference methods not called by default, or called with other arguments | every check that calls inference methods |
+| `not_inference` | public methods that aren't inference (they train, configure, or don't read the fitted state), e.g. `["fit_predict_residuals"]`. `fit`, `get_params`, `set_output` and the other scikit-learn ones are known already | `check_inference_methods_known` |
+| `allowed_private` | private attribute names inference may read, for scikit-learn subclasses (filled in by the full checks) | `check_inference_state_is_public` |
+| `format_name` | the format to save and load in (default `"json"`) | `check_estimators_openmodels` |
+| `custom_estimators` | passed to `SklearnSerializer(custom_estimators=...)`. By default, the estimator's class and those of the estimators it holds; pass your package's discovery function to use it instead | `check_estimators_openmodels` |
+| `formats` | the formats to test (default: every registered format whose dependencies are installed) | `parametrize_with_checks`, `check_estimator` |
+| `expected_failed_checks` | `{check_name: reason}` for checks you know fail, as in scikit-learn. A check name covers every format | `parametrize_with_checks`, `check_estimator` |
+
+In `parametrize_with_checks`, `expected_failed_checks`, `extra_calls` and `not_inference` can be
+functions of the estimator, so one decorator covers estimators that need different options.
 
 ## Limitations
 
