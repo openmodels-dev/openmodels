@@ -24,6 +24,7 @@ import pytest
 from sklearn.base import BaseEstimator, is_classifier
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.decomposition import PCA
+from sklearn.utils import get_tags
 
 from test.third_party._harness import (
     CONVENTION_CHECKS,
@@ -77,6 +78,9 @@ def _check_data(X: np.ndarray, y: np.ndarray) -> dict:
 
 def _data(estimator: BaseEstimator) -> SimpleNamespace:
     y = Y_CLASS if is_classifier(estimator) else Y
+    if get_tags(estimator).target_tags.two_d_labels:
+        # A class-membership indicator matrix (SIMCA): one column per class.
+        y = np.column_stack([1 - Y_CLASS, Y_CLASS])
     return SimpleNamespace(X=X, y=y, x_axis=X_AXIS, reference=X[:1], fit_args=(X, y))
 
 
@@ -127,15 +131,28 @@ CONSTRUCTOR_ARGS = {
             "metadata": ("reference",),
         }
     },
+    # Its params all default to None, but fit needs one of estimator or estimators.
+    "SIMCA": {
+        "default": lambda: {
+            "estimator": import_module("chemotools.classification").OneClassPCA(
+                n_components=1
+            )
+        }
+    },
 }
 
 EXTRA_CALLS = {
     "predict_residuals": lambda e, d: e.predict_residuals(d.X, d.y),
     "predict_all_components": lambda e, d: e.predict_all_components(d.X),
+    "compute_distances": lambda e, d: e.compute_distances(d.X),
+    "predict_labels": lambda e, d: e.predict_labels(d.X),
 }
 
 EXTRA_NOT_INFERENCE = {
     "fit_predict_residuals": "training",
+    "fit_predict_labels": "training",
+    "add_model": "training: fits and appends a class model",
+    "get_class_model": "returns a fitted class model, doesn't infer",
 }
 
 CALL_OVERRIDES = {
@@ -156,7 +173,16 @@ CALL_OVERRIDES = {
 _IKPLS_INNER = Gap(
     "ikpls.sklearn.PLS.fit keeps an ikpls.numpy.PLS object in inner_ (and a private _y_1d)",
     owner="upstream",
-    match=r"SerializationError: Can't serialize (PLSRegression|PLSDA)\.inner_ \(ikpls\.numpy\.PLS\)",
+    match=r"SerializationError: Can't serialize (PLSRegression|PLSDiscriminantAnalysis)\.inner_ \(ikpls\.numpy\.PLS\)",
+)
+# ikpls >= 6.4.0 (chemotools #336) fixes 1: inference reads public attributes only. It still keeps
+# the inner model in the private _inner, for the deprecated inner_ property only (removed in
+# ikpls 7.0.0), so it isn't saved and only the attribute comparison differs.
+_IKPLS_PRIVATE_INNER = Gap(
+    "ikpls.sklearn.PLS keeps the inner model in the private _inner, for the deprecated inner_ "
+    "property only (removed in ikpls 7.0.0)",
+    owner="upstream",
+    match=r"missing after load: \['_inner'\], extra after load: \[\]",
 )
 # 3: solver_ holds a BandedSolver object; it can be rebuilt from lam + DtD_.
 _BANDED_SOLVER = Gap(
@@ -188,20 +214,19 @@ _AUGMENTERS = (
 _WHITTAKER = ("AirPls", "ArPls", "AsLs", "WhittakerSmooth")
 _WINDOW_FILTERS = ("SavitzkyGolayFilter", "ModifiedSincFilter")
 _MFT = "MetadataFunctionTransformer-subtract_reference"
+_CHEMOTOOLS_PLS = ("PLSRegression", "PLSDiscriminantAnalysis")
 
 # (estimator case id, check) -> Gap. Check is one of CHECKS or an inference method.
 KNOWN_GAPS: dict = {
-    **{(name, "roundtrip"): _IKPLS_INNER for name in ("PLSRegression", "PLSDA")},
+    **{(name, "roundtrip"): _IKPLS_INNER for name in _CHEMOTOOLS_PLS},
+    **{(name, "attributes"): _IKPLS_PRIVATE_INNER for name in _CHEMOTOOLS_PLS},
     **{
         (f"{name}-chemotools_pls", "roundtrip"): _IKPLS_INNER
         for name in _LATENT_DETECTORS + _PLS_ONLY + _SELECTORS
     },
     **{(name, "roundtrip"): _BANDED_SOLVER for name in _WHITTAKER},
     # The public checks find the same gaps, each with the owner they classify it as.
-    **{
-        (name, "check_estimators_openmodels"): _IKPLS_INNER
-        for name in ("PLSRegression", "PLSDA")
-    },
+    **{(name, "check_estimators_openmodels"): _IKPLS_INNER for name in _CHEMOTOOLS_PLS},
     ("PLSRegression", "check_inference_state_is_public"): _private_state("_y_1d"),
     **{(name, "check_estimators_openmodels"): _BANDED_SOLVER for name in _WHITTAKER},
     **{
@@ -250,7 +275,9 @@ CHEMOTOOLS = PackageSpec(
     call_overrides=CALL_OVERRIDES,
     known_gaps=KNOWN_GAPS,
     # On chemotools' main branch, not in 0.5.0 (the latest release): drop once released.
-    newer_estimators={"PLSDA": "after 0.5.0 (chemotools #298)"},
+    newer_estimators={
+        "PLSDiscriminantAnalysis": "after 0.5.0 (chemotools #298, renamed in #310)"
+    },
     check_data=_check_data,
     # inspector/plotting need matplotlib (chemotools[viz]) and hold displays, not estimators.
     skipped_warning=r"Skipping '(?!chemotools\.(?:inspector|plotting)')[^']*' during discovery",
