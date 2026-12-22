@@ -1,4 +1,4 @@
-# <img src="docs/_static/logoOpenmodels_library.svg" alt="" width="96" align="top" />&nbsp;&nbsp;&nbsp;OpenModels
+# <img src="https://raw.githubusercontent.com/openmodels-dev/openmodels/main/docs/_static/logoOpenmodels_library.svg" alt="" width="96" align="top" />&nbsp;&nbsp;&nbsp;OpenModels
 
 [![PyPI version](https://img.shields.io/pypi/v/openmodels)](https://pypi.org/project/openmodels)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
